@@ -6,9 +6,12 @@
     old_ip: "XXX.XXX.XXX.XXX"
     new_ip: "XXX.XXX.XXX.XXX"
     fqdn: "bbbX.example.com"
+    # Let's Encrypt / certbot settings
+    get_cert: true
+    email: "you@example.com"
+    certbot_webroot: "/var/www/bigbluebutton-default/assets/"
+    nginx_site_config: /etc/nginx/sites-available/bigbluebutton
   tasks:
-    - name: Set IP address for BigBlueButton
-      shell: bbb-conf --setip {{ fqdn }}
     - name: Replace IP address in files
       shell: sed -i 's/{{ old_ip }}/{{ new_ip }}/g' {{ item }}
       with_items:
@@ -26,6 +29,62 @@
         - /etc/bigbluebutton/bbb-html5.yml
         - /usr/share/bbb-web/WEB-INF/classes/spring/turn-stun-servers.xml
         - /usr/share/bigbluebutton/nginx/sip.nginx
+    - name: Check whether the nginx site config exists
+      stat:
+        path: "{{ nginx_site_config }}"
+      register: nginx_site_config_stat
+    - name: Point nginx server_name at the new fqdn
+      replace:
+        path: "{{ nginx_site_config }}"
+        regexp: '^(\s*)server_name\s+[^;]+;'
+        replace: '\1server_name {{ fqdn }};'
+      when: nginx_site_config_stat.stat.exists
+    - name: Validate nginx configuration
+      command: nginx -t
+      changed_when: false
+      when: nginx_site_config_stat.stat.exists
+    - name: Reload nginx
+      systemd:
+        name: nginx
+        state: reloaded
+      when: nginx_site_config_stat.stat.exists
+    - name: Set IP address for BigBlueButton
+      command: bbb-conf --setip {{ fqdn }}
+    - name: Check whether certbot is installed
+      shell: command -v certbot
+      register: certbot_check
+      changed_when: false
+      failed_when: false
+      when: get_cert | bool
+    - name: Warn that certbot is missing
+      debug:
+        msg: "certbot is not installed on {{ inventory_hostname }}; skipping certificate request for {{ fqdn }}"
+      when:
+        - get_cert | bool
+        - certbot_check.rc != 0
+    - name: Obtain Let's Encrypt certificate
+      command:
+        argv:
+          - certbot
+          - --email
+          - "{{ email }}"
+          - --agree-tos
+          - --rsa-key-size
+          - "4096"
+          - -w
+          - "{{ certbot_webroot }}"
+          - -d
+          - "{{ fqdn }}"
+          - --deploy-hook
+          - systemctl reload nginx
+          - --webroot
+          - --non-interactive
+          - certonly
+      args:
+        creates: "/etc/letsencrypt/live/{{ fqdn }}/fullchain.pem"
+      when:
+        - get_cert | bool
+        - certbot_check.rc == 0
     - name: Restart BigBlueButton
       shell: bbb-conf --restart
     - name: Change directory to bbb-monitoring
