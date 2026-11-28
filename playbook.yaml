@@ -48,8 +48,6 @@
         name: nginx
         state: reloaded
       when: nginx_site_config_stat.stat.exists
-    - name: Set IP address for BigBlueButton
-      command: bbb-conf --setip {{ fqdn }}
     - name: Check whether certbot is installed
       shell: command -v certbot
       register: certbot_check
@@ -85,6 +83,8 @@
       when:
         - get_cert | bool
         - certbot_check.rc == 0
+    - name: Set IP address for BigBlueButton
+      command: bbb-conf --setip {{ fqdn }}
     - name: Restart BigBlueButton
       shell: bbb-conf --restart
     - name: Change directory to bbb-monitoring
