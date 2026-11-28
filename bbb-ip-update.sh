@@ -16,6 +16,13 @@ webroot="/var/www/bigbluebutton-default/assets/"
 # nginx site config that holds the server_name directive
 nginx_site="/etc/nginx/sites-available/bigbluebutton"
 
+# haproxy terminates TLS on :443 and proxies to nginx; its config and
+# certificate bundle must follow the new IP and fqdn too
+haproxy_config="/etc/haproxy/haproxy.cfg"
+haproxy_certbundle="/etc/haproxy/certbundle.pem"
+certbot_cert_dir="/etc/letsencrypt/live/$fqdn"
+haproxy_deploy_hook="/etc/letsencrypt/renewal-hooks/deploy/haproxy"
+
 # Array of configuration files
 config_files=(/etc/turnserver.conf /usr/share/bigbluebutton/nginx/sip.nginx /etc/bigbluebutton/bbb-web.properties /usr/share/bbb-web/WEB-INF/classes/bigbluebutton.properties /etc/nginx/sites-available/bigbluebutton /opt/freeswitch/etc/freeswitch/vars.xml /opt/freeswitch/etc/freeswitch/sip_profiles/external.xml /usr/local/bigbluebutton/core/scripts/bigbluebutton.yml /etc/bigbluebutton/nginx/sip.nginx /usr/local/bigbluebutton/bbb-webrtc-sfu/config/default.yml /etc/bigbluebutton/bbb-webrtc-sfu/production.yml /usr/share/meteor/bundle/programs/server/assets/app/config/settings.yml /etc/bigbluebutton/bbb-html5.yml /usr/share/bbb-web/WEB-INF/classes/spring/turn-stun-servers.xml)
 
@@ -67,6 +74,56 @@ if $dry_run ; then
     echo "Dry run: IP address would be set to $fqdn"
 else
     bbb-conf --setip "$fqdn"
+fi
+
+# Update haproxy: the TURN backend still uses the old IP, and haproxy serves
+# its own certificate bundle on :443 rather than the one nginx uses.
+# Without this, TURN stays bound to an unreachable address and :443 keeps
+# presenting the old certificate.
+if [ -f "$haproxy_config" ]; then
+    if $dry_run ; then
+        echo "Dry run: old IP in $haproxy_config would be replaced with $new_ip"
+        echo "Dry run: $haproxy_certbundle would be rebuilt from $certbot_cert_dir"
+    else
+        echo "Updating old IP in $haproxy_config"
+        sed -i "s/$old_ip/$new_ip/g" "$haproxy_config"
+        if haproxy -c -f "$haproxy_config" >/dev/null 2>&1; then
+            if [ -f "$certbot_cert_dir/fullchain.pem" ] && [ -f "$certbot_cert_dir/privkey.pem" ]; then
+                echo "Rebuilding $haproxy_certbundle from $certbot_cert_dir"
+                cat "$certbot_cert_dir/fullchain.pem" > "$haproxy_certbundle.new"
+                echo >> "$haproxy_certbundle.new"
+                cat "$certbot_cert_dir/privkey.pem" >> "$haproxy_certbundle.new"
+                chmod 0640 "$haproxy_certbundle.new"
+                chown root:haproxy "$haproxy_certbundle.new" 2>/dev/null
+                mv "$haproxy_certbundle.new" "$haproxy_certbundle"
+            else
+                echo "No certificate for $fqdn in $certbot_cert_dir; leaving $haproxy_certbundle unchanged"
+            fi
+            if [ -w "$haproxy_deploy_hook" ]; then
+                echo "Pointing $haproxy_deploy_hook at $fqdn"
+                sed -i -E "s|/etc/letsencrypt/live/[^/]+/|/etc/letsencrypt/live/$fqdn/|g" "$haproxy_deploy_hook"
+            fi
+            systemctl reload haproxy
+        else
+            echo "haproxy config test failed; not reloading haproxy"
+        fi
+    fi
+else
+    echo "$haproxy_config not found"
+fi
+
+# coturn keeps its listening/relay sockets bound at start-up, and
+# bbb-conf --restart does not restart it, so the edited turnserver.conf
+# would never take effect without this
+if systemctl list-unit-files 2>/dev/null | grep -q '^coturn\.service'; then
+    if $dry_run ; then
+        echo "Dry run: coturn would be restarted"
+    else
+        echo "Restarting coturn"
+        systemctl restart coturn
+    fi
+else
+    echo "coturn service not found"
 fi
 
 # Update IP addresses in bbb-monitoring
